@@ -20,6 +20,8 @@ SPI_HALF_PERIOD_NS = 500  # SCLK at one tenth of the 10 MHz system clock
 REG_COEF0 = 0x00
 REG_STATUS = 0x10
 REG_CONTROL = 0x11
+REG_ACC_LO = 0x12
+REG_ACC_HI = 0x13
 CMD_READ = 0x80
 
 STATUS_READY = 1 << 0
@@ -222,6 +224,11 @@ class TinyFirHost:
 
     async def read_status(self) -> int:
         return await self.reg_read(REG_STATUS)
+
+    async def read_acc(self) -> int:
+        low = await self.reg_read(REG_ACC_LO)
+        high = signed16(await self.reg_read(REG_ACC_HI))
+        return (high << 16) | low
 
     async def control(self, word: int) -> None:
         await self.reg_write(REG_CONTROL, word)

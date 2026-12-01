@@ -11,6 +11,8 @@ from fir_model import COEF_MAX, COEF_MIN, NUM_TAPS
 
 ADDR_STATUS = 0x10
 ADDR_CONTROL = 0x11
+ADDR_ACC_LO = 0x12
+ADDR_ACC_HI = 0x13
 
 
 async def start(dut):
@@ -20,6 +22,7 @@ async def start(dut):
     dut.spi_cs_n.value = 1
     dut.status.value = 0
     dut.calc_active.value = 0
+    dut.acc.value = 0
     dut.coef_read_data.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 2)
@@ -107,7 +110,7 @@ async def test_every_command_byte(dut):
 
 @cocotb.test()
 async def test_read_data_paths(dut):
-    """Coefficient and status reads return the correct word on MISO, MSB first."""
+    """Coefficient, status and accumulator reads return the correct word on MISO, MSB first."""
     await start(dut)
     rng = random.Random(61)
     for _ in range(200):
@@ -125,6 +128,16 @@ async def test_read_data_paths(dut):
         dut.status.value = status
         received, _ = await frame(dut, bits_of(0x80 | ADDR_STATUS, 8) + [1] * 16, half=5)
         assert received[8:] == bits_of(status, 16)
+
+    # The 20-bit ends, the sign boundary and +/-2^18, then random values.
+    extremes = [0x00000, 0x7FFFF, 0x80000, 0xFFFFF, 0x40000, 0xC0000, 0x0FFFF, 0x10000]
+    for raw in extremes + [rng.randrange(1 << 20) for _ in range(100)]:
+        dut.acc.value = raw
+        signed = raw - (1 << 20) if raw >= (1 << 19) else raw
+        received, _ = await frame(dut, bits_of(0x80 | ADDR_ACC_LO, 8) + [1] * 16, half=5)
+        assert received[8:] == bits_of(raw & 0xFFFF, 16), f"ACC_LO of 0x{raw:05x}"
+        received, _ = await frame(dut, bits_of(0x80 | ADDR_ACC_HI, 8) + [1] * 16, half=5)
+        assert received[8:] == bits_of((signed >> 16) & 0xFFFF, 16), f"ACC_HI of 0x{raw:05x}"
 
 
 @cocotb.test()

@@ -12,14 +12,18 @@ from tinyfir_host import (
     CLK_PERIOD_NS,
     CONTROL_CLEAR_FLAGS,
     CONTROL_CLEAR_HISTORY,
+    REG_ACC_HI,
+    REG_ACC_LO,
     REG_COEF0,
     REG_CONTROL,
     REG_STATUS,
+    SPI_HALF_PERIOD_NS,
     STATUS_OVERRUN,
     STATUS_READY,
     STATUS_REJECTED,
     STATUS_SATURATED,
     TinyFirHost,
+    signed16,
     to_bits,
 )
 
@@ -239,8 +243,11 @@ async def test_spi_invalid_commands(dut):
 
     # Reading anywhere is harmless. Unmapped reads and reads with reserved bits
     # return zero rather than aliasing onto a real register.
-    # Every coefficient is nonzero and STATUS shows ready, so an alias would return data.
-    for command in list(range(REG_CONTROL, 0x20)) + [0x20, 0x2F, 0x30, 0x4A, 0x50, 0x6F, 0x70]:
+    # Every coefficient is nonzero, STATUS shows ready and ACC_LO holds the last
+    # result, so an alias would return data.
+    assert await host.reg_read(REG_ACC_LO) != 0
+    unmapped = [command for command in range(REG_CONTROL, 0x20) if command not in (REG_ACC_LO, REG_ACC_HI)]
+    for command in unmapped + [0x20, 0x2F, 0x30, 0x32, 0x4A, 0x50, 0x53, 0x6F, 0x70, 0x72]:
         received = await host.spi_frame(to_bits(0x80 | command, 8) + [1] * 16)
         assert not any(received), f"read command 0x{command:02x} returned data"
     await expect_status_flags(host, 0, "after reads")
@@ -619,6 +626,55 @@ async def test_overflow_and_sign(dut):
             max(-128, min(127, floor)),
             floor < -128 or floor > 127,
         )
+
+
+@cocotb.test(timeout_time=200, timeout_unit="ms")
+async def test_accumulator_readback(dut):
+    """ACC_LO and ACC_HI return the exact accumulator and hold it until the next sample."""
+    host = await start_host(dut, seed=305)
+    assert await host.read_acc() == 0, "accumulator after reset"
+
+    rng = random.Random(3051)
+    cases = [
+        (
+            [rng.randint(COEF_MIN, COEF_MAX) for _ in range(NUM_TAPS)],
+            [rng.randint(-128, 127) for _ in range(24)],
+        ),
+        # Both ends of the range, +2^18 and -2^18, and the largest sums of 127s.
+        ([-128] * NUM_TAPS, [-128] * NUM_TAPS),
+        ([128] * NUM_TAPS, [-128] * NUM_TAPS),
+        ([128] * NUM_TAPS, [127] * NUM_TAPS),
+        ([-128] * NUM_TAPS, [127] * NUM_TAPS),
+    ]
+    seen = set()
+    for coefficients, samples in cases:
+        await host.load_filter(coefficients)
+        model = FirModel(coefficients)
+        for sample in samples:
+            wanted = model.step(sample)
+            expect_results(await host.run_samples([sample]), [wanted], f"{coefficients[0]} {sample}")
+            acc = wanted.accumulator
+            low = await host.reg_read(REG_ACC_LO)
+            high = await host.reg_read(REG_ACC_HI)
+            assert (low, high) == (acc & 0xFFFF, (acc >> 16) & 0xFFFF), (
+                f"accumulator {acc}: read HI 0x{high:04x} LO 0x{low:04x}"
+            )
+            if not wanted.saturated:
+                assert signed16(low) == acc, f"accumulator {acc}: ACC_LO alone is exact without clipping"
+            seen.add(acc)
+    assert {2**18, -(2**18)} <= seen, "the sweep missed an end of the range"
+
+    # The value holds through other SPI traffic until the next sample is accepted.
+    held = await host.read_acc()
+    assert held == -128 * 127 * NUM_TAPS
+    await host.write_coefs([5] * NUM_TAPS)
+    await host.clear_history()
+    await host.clear_flags()
+    await ClockCycles(dut.clk, 100)
+    assert await host.read_acc() == held
+    expect_results(await host.run_samples([7]), FirModel([5] * NUM_TAPS).run([7]), "after holding")
+    assert await host.read_acc() == 35
+    await expect_status_flags(host, 0, "after accumulator reads")
 
 
 # ----- Sample interface and timing -----
@@ -1056,6 +1112,73 @@ async def test_spi_read_during_calculation(dut):
     await ClockCycles(dut.clk, 10)
     expect_results(results, model.run(samples), "reads during samples")
     await expect_status_flags(host, 0, "reads during samples")
+
+
+def partial_sums(window, coefficients) -> list[int]:
+    """The accumulator after each MAC clock. Slot k adds taps k and k + 8."""
+    half = NUM_TAPS // 2
+    sums = [0]
+    for k in range(half):
+        sums.append(sums[-1] + window[k] * coefficients[k] + window[k + half] * coefficients[k + half])
+    return sums
+
+
+@cocotb.test(timeout_time=100, timeout_unit="ms")
+async def test_accumulator_read_during_calculation(dut):
+    """An accumulator read is a snapshot at one clock edge, partial sums included.
+
+    The read word loads on the 8th SCLK rise, which passes through the same two-flop
+    synchronizer as the strobe. A read whose 8th rise comes d clocks after the strobe
+    rise therefore sees the accumulator after d - 1 MAC edges.
+    """
+    host = await start_host(dut, seed=409)
+    coefficients = [11, -22, 33, -44, 55, -66, 77, -88, 99, -110, 121, -128, 128, -7, 3, -1]
+    await host.load_filter(coefficients)
+    model = FirModel(coefficients)
+    rng = random.Random(4091)
+    prime = [rng.randint(-128, 127) for _ in range(NUM_TAPS)]
+    primed = model.run(prime)
+    expect_results(await host.run_samples(prime), primed, "priming")
+    previous = primed[-1].accumulator
+
+    timeline = {}
+    for delay in range(-2, 12):
+        # Pick a sample that makes every value the read could see distinct.
+        while True:
+            sample = rng.randint(-128, 127)
+            sequence = [previous] + partial_sums([sample] + model.history[:-1], coefficients)
+            if len({value & 0xFFFF for value in sequence}) == len(sequence):
+                break
+        wanted = model.step(sample)
+        assert sequence[-1] == wanted.accumulator
+
+        await host.settle()
+        first = len(host.results)
+        # Start mid-cycle so neither edge races the clock.
+        await RisingEdge(dut.clk)
+        await Timer(CLK_PERIOD_NS // 2, "ns")
+        read = cocotb.start_soon(host.reg_read(REG_ACC_LO, phase=False))
+        # The 8th SCLK rise comes 15 half periods after chip select falls.
+        await Timer(15 * SPI_HALF_PERIOD_NS - delay * CLK_PERIOD_NS - CLK_PERIOD_NS, "ns")
+        dut.ui_in.value = sample & 0xFF
+        await Timer(CLK_PERIOD_NS, "ns")
+        dut.sample_strobe.value = 1
+        await ClockCycles(dut.clk, 5)
+        dut.sample_strobe.value = 0
+        low = await read
+        await host.settle()
+        expect_results(host.results[first:], [wanted], f"delay {delay}")
+
+        # Index 0 is the previous result, 1 the cleared accumulator, 9 the new result.
+        index = min(max(delay, 0), len(sequence) - 1)
+        timeline[delay] = next((i for i, value in enumerate(sequence) if value & 0xFFFF == low), None)
+        assert low == sequence[index] & 0xFFFF, (
+            f"delay {delay}: read 0x{low:04x}, expected {sequence[index]} from {sequence}"
+        )
+        previous = wanted.accumulator
+
+    dut._log.info("Accumulator read delay -> value index (0 = previous result): %s", timeline)
+    await expect_status_flags(host, 0, "after accumulator reads")
 
 
 # ----- Filter demonstrations -----
