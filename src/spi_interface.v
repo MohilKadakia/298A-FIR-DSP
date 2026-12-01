@@ -12,6 +12,8 @@
 //   0x10       STATUS        R    [3] overrun, [2] write rejected,
 //                                 [1] saturated, [0] ready
 //   0x11       CONTROL       W    [1] clear status flags, [0] clear history
+//   0x12       ACC_LO        R    acc[15:0]
+//   0x13       ACC_HI        R    acc[19:16], sign-extended
 //
 // A write commits when chip select rises, and only if it had exactly 24 clocks,
 // a legal address, a legal value, and no calculation is running. Any other
@@ -25,6 +27,7 @@ module spi_interface (
     output reg        spi_miso,
     input  wire [3:0] status,
     input  wire       calc_active,
+    input  wire [19:0] acc,
     output wire [3:0] coef_read_addr,
     input  wire [8:0] coef_read_data,
     output wire       coef_write_en,
@@ -37,6 +40,8 @@ module spi_interface (
 
   localparam [4:0] ADDR_STATUS = 5'h10;
   localparam [4:0] ADDR_CONTROL = 5'h11;
+  localparam [4:0] ADDR_ACC_LO = 5'h12;
+  localparam [4:0] ADDR_ACC_HI = 5'h13;
   localparam [4:0] BITS_COMMAND = 5'd8;
   localparam [4:0] BITS_TOTAL = 5'd24;
   // The counter sticks here, so an overlong transaction cannot wrap back to 24.
@@ -74,6 +79,8 @@ module spi_interface (
     if (shift_q[5:4] != 2'b00) read_word = 16'd0;
     else if (!incoming_addr[4]) read_word = {{7{coef_read_data[8]}}, coef_read_data};
     else if (incoming_addr == ADDR_STATUS) read_word = {12'd0, status};
+    else if (incoming_addr == ADDR_ACC_LO) read_word = acc[15:0];
+    else if (incoming_addr == ADDR_ACC_HI) read_word = {{12{acc[19]}}, acc[19:16]};
     else read_word = 16'd0;
   end
 

@@ -120,6 +120,7 @@ module fir_core (
       .spi_miso       (spi_miso),
       .status         ({overrun_flag_q, rejected_flag_q, saturated, ready}),
       .calc_active    (calc_active),
+      .acc            (acc),
       .coef_read_addr (coef_read_addr),
       .coef_read_data (coef_read_data),
       .coef_write_en  (coef_write_en),
@@ -139,7 +140,5 @@ module fir_core (
       overrun_flag_q  <= overrun | (overrun_flag_q & ~clear_flags);
     end
   end
-
-  wire _unused = &{acc[6:0], 1'b0};
 
 endmodule
