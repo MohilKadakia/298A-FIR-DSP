@@ -1,20 +1,17 @@
-# Sample testbench for a Tiny Tapeout project
+# TinyFIR tests
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
-
-## Setting up
-
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
+Both suites use [cocotb](https://docs.cocotb.org/en/stable/) and Icarus and run in the devcontainer. What each test covers is in the Verification section of [docs/design_doc.md](../docs/design_doc.md#verification).
 
 ## How to run
 
-To run the RTL simulation:
-
 ```sh
-make -B
+cd test && make clean && make     # 30 system tests, about 3 min
+cd test/unit && make              # 16 unit tests, about 9 min
+cd test/unit && make fir_mac      # one module
+cd test && make WAVES=all         # dump the full hierarchy to tb.fst
 ```
+
+`make` exits 0 even when tests fail. Look for `FAIL=0` in the summary or grep `results.xml` for `<failure`.
 
 To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v`.
 
